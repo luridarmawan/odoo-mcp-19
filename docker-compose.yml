@@ -2,8 +2,27 @@ services:
   odoo-mcp:
     build: .
     container_name: odoo-mcp-19
+    # Come back after a crash, docker daemon restart or host reboot. Without this
+    # the container stays down until someone runs `docker compose up -d` again.
+    restart: unless-stopped
+    init: true
     ports:
       - "${MCP_BIND:-127.0.0.1}:${MCP_PORT:-8080}:${MCP_PORT:-8080}"
+    logging:
+      driver: json-file
+      options:
+        max-size: "10m"
+        max-file: "3"
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - import socket; socket.create_connection(("127.0.0.1", ${MCP_PORT:-8080}), 3).close()
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 20s
     environment:
       # Odoo connection (global instance; in multi-user mode the per-user
       # credentials come from the shared registry instead of env)
