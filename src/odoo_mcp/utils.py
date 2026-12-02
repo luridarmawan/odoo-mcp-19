@@ -14,14 +14,18 @@ from collections import OrderedDict
 from datetime import datetime
 from typing import Any, Dict, List, Optional, Sequence, cast
 
+from .api_reference import build_api_index
 from .constants import (
     _API_INDEX_CACHE,
     _API_INDEX_CACHE_LOCK,
     _API_INDEX_CACHE_MAX_ENTRIES,
+    _API_INDEX_REFUSALS,
     _DOC_CACHE,
     _DOC_CACHE_LOCK,
     _DOC_CACHE_MAX_ENTRIES,
     _DOC_CACHE_TTL,
+    _DOC_NEGATIVE_TTL,
+    _DOC_REFUSALS,
     _RUNTIME_ISSUES_LOCK,
     ERROR_CATEGORIES,
     MODULE_KNOWLEDGE,
@@ -63,6 +67,58 @@ def _build_compact_schema(fields: Dict[str, Any]) -> Dict[str, Any]:
     return {"fields": compact, "required_fields": required}
 
 
+# Chatter, activity, rating and portal mixin fields: writable on paper, on ~every
+# business model, and never what a create/write payload is about.
+_BOOTSTRAP_MIXIN_PREFIXES = ("message_", "activity_", "rating_", "website_message_", "access_")
+_RELATIONAL_TYPES = ("many2one", "one2many", "many2many")
+
+
+def _build_bootstrap_schema(fields: Dict[str, Any], max_fields: int) -> Dict[str, Any]:
+    """Digest of a model for ``odoo://session-bootstrap``: its writable fields, grouped by type.
+
+    Five quick-schemas are ~60 KB, four times what ``read_resource`` returns by
+    default, and no selection of ``{name: {t, rel, ...}}`` entries holds enough
+    fields in a fifth of 15 000 chars. Grouping names under their type costs a
+    third of that per field, so a model's first ``max_fields`` writable fields
+    fit: required ones, then Odoo's own definition order (base fields before
+    the ones added by extensions). Readonly fields and the chatter / activity /
+    portal mixins are left to ``odoo://model/{model}/quick-schema``; ``state``
+    is readonly on most models, so its values get their own key.
+
+    - required: names a ``create`` must provide
+    - writable: {type: [names]} — {type: {name: comodel}} for relational types
+    - state_values: the ``state`` selection, when the model has one
+    - field_count: every field of the model, readonly ones included
+    - writable_total / writable_shown: how many fields qualify, and how many are listed
+    """
+    required = [name for name, meta in fields.items() if meta.get("required")]
+    candidates = [
+        name
+        for name, meta in fields.items()
+        if not meta.get("readonly") and not name.startswith(_BOOTSTRAP_MIXIN_PREFIXES)
+    ]
+    # Stable sort: required first, Odoo's definition order inside each group.
+    candidates.sort(key=lambda name: not fields[name].get("required"))
+    shown = candidates[:max_fields]
+
+    writable: Dict[str, Any] = {}
+    for name in shown:
+        ftype = fields[name].get("type") or "unknown"
+        if ftype in _RELATIONAL_TYPES:
+            writable.setdefault(ftype, {})[name] = fields[name].get("relation", "")
+        else:
+            writable.setdefault(ftype, []).append(name)
+
+    schema: Dict[str, Any] = {"required": required, "writable": writable}
+    state = fields.get("state") or {}
+    if state.get("type") == "selection" and state.get("selection"):
+        schema["state_values"] = state["selection"]
+    schema["field_count"] = len(fields)
+    schema["writable_total"] = len(candidates)
+    schema["writable_shown"] = len(shown)
+    return schema
+
+
 def _strip_html(html_str: str) -> str:
     """Strip HTML tags and normalize whitespace for plain text display."""
     if not html_str:
@@ -80,13 +136,163 @@ def _client_identity(client: Any) -> tuple[Any, Any]:
     return (getattr(client, "url", None), getattr(client, "username", None))
 
 
+def _dumps(payload: Any) -> str:
+    """Serialize a resource payload without whitespace.
+
+    The reader is an agent: indentation costs it tokens and eats into the
+    15 000-char ``read_resource`` budget (a 150-field ``/fields`` went from
+    truncated to whole). ``tests/test_resource_payloads.py`` checks every route.
+    """
+    return json.dumps(payload, separators=(",", ":"))
+
+
+def _trim_json(node: Any, need: int, path: List[str], dropped: Dict[str, Dict[str, int]]) -> int:
+    """Remove at least ``need`` serialized chars from ``node`` in place; return the chars removed.
+
+    Descends into the largest child when it is a collection that stands out (the
+    field map of a schema, the model list of a catalogue, one section far bigger
+    than its siblings) and drops trailing items there, so the other keys keep
+    their place. Among items of similar size it drops trailing ones, or the one
+    scalar that covers the need. ``dropped`` records, per path, how many items
+    are left out of how many.
+    """
+    is_dict = isinstance(node, dict)
+    entries = list(node.items()) if is_dict else list(enumerate(node))
+    if not entries:
+        return 0
+    sizes = [(key, len(_dumps(value))) for key, value in entries]
+    big_key, big_size = max(sizes, key=lambda pair: pair[1])
+    child = node[big_key]
+    total = sum(size for _, size in sizes)
+    stands_out = big_size * 2 > total or (
+        big_size * 8 > total and (big_size >= need or big_size * len(sizes) > 2 * total)
+    )
+    if isinstance(child, (dict, list)) and child and stands_out:
+        return _trim_json(child, need, path + [str(big_key)], dropped)
+
+    label = "/".join(path) or "(root)"
+    # A scalar that outweighs all its siblings (one huge string) goes alone; otherwise trailing items do.
+    victims = [(big_key, big_size)] if is_dict and big_size * 2 > total and big_size >= need else list(reversed(sizes))
+    removed = 0
+    for key, size in victims:
+        if removed >= need:
+            break
+        value = node[key]
+        if isinstance(value, (dict, list)) and value and size > need - removed and size * 8 > total:
+            # Removing this sizeable collection whole would overshoot: shorten it instead.
+            removed += _trim_json(value, need - removed, path + [str(key)], dropped)
+            break
+        # +1 for the separating comma; a dict item also carries its quoted key and the colon.
+        removed += size + 1 + (len(_dumps(str(key))) + 1 if is_dict else 0)
+        if is_dict:
+            del node[key]
+        else:
+            node.pop()
+        # A collection emptied earlier and now removed whole is covered by this node's own count.
+        gone = "/".join(path + [str(key)])
+        for stale in [p for p in dropped if p == gone or p.startswith(gone + "/")]:
+            del dropped[stale]
+    dropped[label] = {"kept": len(node), "of": dropped.get(label, {}).get("of", len(entries))}
+    return removed
+
+
+def fit_json_to_budget(text: str, max_chars: int, hint: str) -> Optional[str]:
+    """Shrink a JSON payload to ``max_chars`` and keep it valid JSON; ``None`` when ``text`` is not JSON.
+
+    A cut at a character offset hands the agent a fragment no parser accepts.
+    This drops trailing items of the largest collection instead, and says so in
+    a leading ``_truncated`` / ``_dropped`` marker. A budget too small for the
+    marker itself returns the marker alone.
+    """
+    try:
+        data = json.loads(text)
+    except ValueError:
+        return None
+    if isinstance(data, list):
+        data = {"items": data}
+    if not isinstance(data, dict):
+        return None
+
+    dropped: Dict[str, Dict[str, int]] = {}
+    while True:
+        marker = {
+            "_truncated": True,
+            "_total_chars": len(text),
+            "_dropped": [{"path": path, **counts} for path, counts in dropped.items()],
+            "_hint": hint,
+        }
+        # The marker wins over a payload key of the same name.
+        out = _dumps({**marker, **{key: value for key, value in data.items() if key not in marker}})
+        over = len(out) - max_chars
+        if over <= 0 or not _trim_json(data, over, [], dropped):
+            return out
+
+
+def _cached_doc_answer(
+    cache: Dict[Any, tuple[float, dict]], refusals: Dict[Any, float], key: Any, now: float
+) -> tuple[bool, Optional[dict]]:
+    """``(True, doc)`` for a fresh document, ``(True, None)`` for a recent refusal, else ``(False, None)``.
+
+    The caller holds the lock guarding both dicts.
+    """
+    entry = cache.get(key)
+    if entry is not None and now - entry[0] < _DOC_CACHE_TTL:
+        return True, entry[1]
+    refused_at = refusals.get(key)
+    if refused_at is not None and now - refused_at < _DOC_NEGATIVE_TTL:
+        return True, None
+    return False, None
+
+
+def _store_doc_answer(
+    cache: Dict[Any, tuple[float, dict]],
+    refusals: Dict[Any, float],
+    key: Any,
+    now: float,
+    doc: Optional[dict],
+    cap: int,
+) -> None:
+    """Record a document, or a refusal when ``doc`` is None, each dict under its own ``cap`` (oldest evicted).
+
+    The caller holds the lock guarding both dicts.
+    """
+    if doc is None:
+        refusals[key] = now
+        while len(refusals) > cap:
+            del refusals[min(refusals, key=refusals.__getitem__)]
+        return
+    cache[key] = (now, doc)
+    refusals.pop(key, None)
+    while len(cache) > cap:
+        del cache[min(cache, key=lambda k: cache[k][0])]
+
+
+def get_server_version() -> Optional[tuple[int, int]]:
+    """The caller's Odoo (major, minor), or None when no client can be built or the version is unreadable.
+
+    Same identity rule as ``_get_live_doc``: a ``PermissionError`` propagates.
+    """
+    try:
+        odoo = get_odoo_client()
+    except PermissionError:
+        raise
+    except Exception as e:
+        logger.warning("Odoo server version unavailable: %s", e)
+        return None
+    return odoo.server_version()
+
+
 def _get_live_doc(model_name: str) -> Optional[Dict[str, Any]]:
     """Fetch live model docs from /doc-bearer/ with in-memory caching.
 
     Cached per caller identity: Odoo builds the document for the requesting user.
     Returns the doc dict if available, or None when the endpoint fails -- the
-    caller then falls back to static data. A caller whose identity cannot be
-    resolved (``PermissionError``) is refused, not answered from static data.
+    caller then falls back to static data. Odoo's refusal (403/404), or a 200 that
+    carries no document, is cached for ``_DOC_NEGATIVE_TTL``, so an API user without
+    ``api_doc.group_allow_doc`` does not pay a failing request per call; a transient
+    failure is not, the next call retries.
+    A caller whose identity cannot be resolved (``PermissionError``) is refused, not
+    answered from static data.
     """
     try:
         odoo = get_odoo_client()
@@ -99,55 +305,53 @@ def _get_live_doc(model_name: str) -> Optional[Dict[str, Any]]:
     key = (*_client_identity(odoo), model_name)
     now = time.time()
     with _DOC_CACHE_LOCK:
-        cached = _DOC_CACHE.get(key)
-        if cached and now - cached[0] < _DOC_CACHE_TTL:
-            return cast(Dict[str, Any], cached[1])
+        hit, cached = _cached_doc_answer(_DOC_CACHE, _DOC_REFUSALS, key, now)
+    if hit:
+        return cached
 
     try:
-        doc = odoo.get_model_doc(model_name)
-        if doc and isinstance(doc, dict) and "methods" in doc:
-            with _DOC_CACHE_LOCK:
-                _DOC_CACHE[key] = (now, doc)
-                if len(_DOC_CACHE) > _DOC_CACHE_MAX_ENTRIES:
-                    oldest = min(_DOC_CACHE, key=lambda k: _DOC_CACHE[k][0])
-                    del _DOC_CACHE[oldest]
-            return doc
+        fetched = odoo.get_model_doc(model_name)
     except Exception as e:
         logger.warning("/doc-bearer/ unavailable for %s: %s", model_name, e)
+        return None
+    doc = fetched if isinstance(fetched, dict) and "methods" in fetched else None
+    with _DOC_CACHE_LOCK:
+        _store_doc_answer(_DOC_CACHE, _DOC_REFUSALS, key, now, doc, _DOC_CACHE_MAX_ENTRIES)
+    return doc
 
-    return None
 
-
-def get_live_api_index() -> Optional[Dict[str, Any]]:
-    """Cached ``/doc-bearer/index.json`` for the current client identity.
+def get_compact_api_index() -> Optional[Dict[str, Any]]:
+    """``build_api_index`` of the current identity's ``/doc-bearer/index.json``, cached.
 
     Keyed by (url, username) because the index is filtered by the caller's
-    groups — in multi-user mode two registry users must not share it. TTL is
-    ``_DOC_CACHE_TTL``, at most ``_API_INDEX_CACHE_MAX_ENTRIES`` identities
-    (oldest evicted). Returns None when the endpoint is unavailable.
+    groups — in multi-user mode two registry users must not share it. Only the
+    compact form is cached: nothing serves the raw ~2 MB index. Same TTLs and
+    refusal handling as ``_get_live_doc``; at most ``_API_INDEX_CACHE_MAX_ENTRIES``
+    identities (oldest evicted).
     """
     client = get_odoo_client()
     key = _client_identity(client)
     now = time.time()
     with _API_INDEX_CACHE_LOCK:
-        cached = _API_INDEX_CACHE.get(key)
-        if cached and now - cached[0] < _DOC_CACHE_TTL:
-            return cast(Dict[str, Any], cached[1])
-    index = client.get_api_index()
-    if not index or not isinstance(index, dict) or "models" not in index:
+        hit, cached = _cached_doc_answer(_API_INDEX_CACHE, _API_INDEX_REFUSALS, key, now)
+    if hit:
+        return cached
+    try:
+        raw = client.get_api_index()
+    except Exception as e:
+        logger.warning("/doc-bearer/index.json unavailable: %s: %s", type(e).__name__, e)
         return None
+    index = build_api_index(raw) if isinstance(raw, dict) and "models" in raw else None
     with _API_INDEX_CACHE_LOCK:
-        _API_INDEX_CACHE[key] = (now, index)
-        while len(_API_INDEX_CACHE) > _API_INDEX_CACHE_MAX_ENTRIES:
-            oldest = min(_API_INDEX_CACHE, key=lambda k: _API_INDEX_CACHE[k][0])
-            del _API_INDEX_CACHE[oldest]
+        _store_doc_answer(_API_INDEX_CACHE, _API_INDEX_REFUSALS, key, now, index, _API_INDEX_CACHE_MAX_ENTRIES)
     return index
 
 
 def clear_api_index_cache() -> None:
-    """Drop every cached index (tests, credential rotation)."""
+    """Drop every cached index and refusal (tests, credential rotation)."""
     with _API_INDEX_CACHE_LOCK:
         _API_INDEX_CACHE.clear()
+        _API_INDEX_REFUSALS.clear()
 
 
 def _categorize_error(error_msg: str) -> str:
@@ -380,19 +584,17 @@ def get_error_suggestion(error_msg: str, model: Optional[str] = None, method: Op
 
 def _get_module_knowledge() -> str:
     """Get the full module knowledge base with special methods and error patterns"""
-    return json.dumps(MODULE_KNOWLEDGE, indent=2)
+    return _dumps(MODULE_KNOWLEDGE)
 
 
 def _get_module_knowledge_by_name(module_name: str) -> str:
     """Get specific module knowledge"""
     modules = MODULE_KNOWLEDGE.get("modules", {})
     if module_name in modules:
-        return json.dumps({"module": module_name, **modules[module_name]}, indent=2)
+        return _dumps({"module": module_name, **modules[module_name]})
     else:
         available = list(modules.keys())
-        return json.dumps(
-            {"error": f"Module '{module_name}' not found in knowledge base", "available_modules": available}, indent=2
-        )
+        return _dumps({"error": f"Module '{module_name}' not found in knowledge base", "available_modules": available})
 
 
 def _get_documentation_urls(target: str) -> str:
@@ -477,7 +679,7 @@ def _get_documentation_urls(target: str) -> str:
                 result["notes"] = mod_data["notes"]
             break
 
-    return json.dumps(result, indent=2)
+    return _dumps(result)
 
 
 # ----- Live fields_get cache (shared by the schema resources and the payload pre-flight) -----

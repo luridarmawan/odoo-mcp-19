@@ -16,12 +16,13 @@ from typing import Any, Sequence, cast
 import requests
 from dotenv import load_dotenv
 
-from .arg_mapping import convert_args_to_v2
+from .arg_mapping import VERSION_SENSITIVE_METHODS, convert_args_to_v2
 from .constants import (
     RATE_LIMIT_MAX_RETRIES,
     RATE_LIMIT_RETRY_DEFAULT_DELAY,
     RATE_LIMIT_RETRY_MAX_DELAY,
     RATE_LIMIT_STATUS,
+    SERVER_VERSION_TTL,
 )
 from .safety import is_side_effect_method
 
@@ -106,6 +107,8 @@ class OdooClient:
                 "A login password will be rejected by Odoo with HTTP 401."
             )
 
+        self._version_cache: tuple[float, tuple[int, int]] | None = None
+
         self._warn_insecure_ssl()
 
     def _warn_insecure_ssl(self):
@@ -137,8 +140,9 @@ class OdooClient:
         """
         url = f"{self.url}/json/2/{model}/{method}"
 
-        # Convert positional args to named args
-        payload = convert_args_to_v2(method, tuple(args), kwargs)
+        # Convert positional args to named args; a few methods differ by server version
+        version = self.server_version() if method in VERSION_SENSITIVE_METHODS else None
+        payload = convert_args_to_v2(method, tuple(args), kwargs, version)
 
         try:
             response = self._post_with_rate_limit_retry(url, payload, retry_allowed=not is_side_effect_method(method))
@@ -204,6 +208,29 @@ class OdooClient:
         """Execute an arbitrary method on a model."""
         return self._execute(model, method, *args, **kwargs)
 
+    def server_version(self) -> tuple[int, int] | None:
+        """(major, minor) of the connected Odoo, e.g. (19, 3) for saas~19.3; None when unreadable.
+
+        Read from ``GET /web/version`` (rpc addon, the one serving ``/json/2``; auth='none',
+        so no group or ACL is needed), which returns ``release.version_info``:
+        ``[19, 0, 0, 'final', 0, '']`` or ``['saas~19', 3, 0, 'final', 0, '']``. Kept for
+        ``SERVER_VERSION_TTL``; a failed read is not kept, and the caller falls back to
+        the 19.0 tables.
+        """
+        now = time.time()
+        if self._version_cache and now - self._version_cache[0] < SERVER_VERSION_TTL:
+            return self._version_cache[1]
+        try:
+            response = self.session.get(f"{self.url}/web/version", timeout=self.timeout)
+            response.raise_for_status()
+            major, minor = response.json()["version_info"][:2]
+            version = (int(str(major).removeprefix("saas~")), int(minor))
+        except Exception as e:
+            logger.warning("Odoo server version unreadable, using the 19.0 argument tables: %s", e)
+            return None
+        self._version_cache = (now, version)
+        return version
+
     def get_models(self) -> dict[str, Any]:
         """Get all available models."""
         try:
@@ -256,36 +283,36 @@ class OdooClient:
         The api_doc module is auto-installed in Odoo 19 (depends: ['web']).
         Requires the user to have the api_doc.group_allow_doc group.
 
-        Returns the full model doc dict or None if unavailable.
+        Returns the full model doc dict, or None when Odoo refuses it (see
+        ``_is_doc_refusal``) — a definitive answer the caller may cache. A failure
+        that can clear on retry (network, timeout, 429, 5xx, non-JSON body) raises.
         """
         url = f"{self.url}/doc-bearer/{model_name}.json"
-        try:
-            response = self.session.post(url, json={}, timeout=self.timeout)
-            response.raise_for_status()
-            data = response.json()
-            # JSON-2 may wrap in {"result": ...} or return directly
-            if isinstance(data, dict) and "result" in data and isinstance(data["result"], dict):
-                return cast(dict[str, Any], data["result"])
-            return cast("dict[str, Any] | None", data)
-        except Exception as e:
-            logger.debug("get_model_doc failed for %s: %s: %s", model_name, type(e).__name__, e)
+        response = self.session.post(url, json={}, timeout=self.timeout)
+        if _is_doc_refusal(response.status_code):
+            logger.debug("/doc-bearer/ refused %s: HTTP %s", model_name, response.status_code)
             return None
+        response.raise_for_status()
+        data = response.json()
+        # JSON-2 may wrap in {"result": ...} or return directly
+        if isinstance(data, dict) and "result" in data and isinstance(data["result"], dict):
+            return cast(dict[str, Any], data["result"])
+        return cast("dict[str, Any] | None", data)
 
     def get_api_index(self) -> dict[str, Any] | None:
         """Fetch /doc-bearer/index.json — every installed module and readable model.
 
-        Same access rule as ``get_model_doc`` (api_doc.group_allow_doc); returns
-        None when the endpoint is unavailable so the caller can fall back.
+        Same access rule and failure contract as ``get_model_doc``: None for a
+        refusal, an exception for anything that can clear on retry.
         """
         url = f"{self.url}/doc-bearer/index.json"
-        try:
-            response = self.session.post(url, json={}, timeout=self.timeout)
-            response.raise_for_status()
-            data = response.json()
-            return cast("dict[str, Any] | None", data if isinstance(data, dict) else None)
-        except Exception as e:
-            logger.warning("/doc-bearer/index.json unavailable: %s: %s", type(e).__name__, e)
+        response = self.session.post(url, json={}, timeout=self.timeout)
+        if _is_doc_refusal(response.status_code):
+            logger.warning("/doc-bearer/index.json refused: HTTP %s", response.status_code)
             return None
+        response.raise_for_status()
+        data = response.json()
+        return cast("dict[str, Any] | None", data if isinstance(data, dict) else None)
 
     def search_read(
         self,
@@ -315,6 +342,16 @@ class OdooClient:
         if fields is not None:
             kwargs["fields"] = fields
         return cast("list[dict[str, Any]]", self._execute(model_name, "read", ids, **kwargs))
+
+
+def _is_doc_refusal(status_code: int) -> bool:
+    """Whether a /doc-bearer/ status is Odoo refusing the document, not a passing failure.
+
+    api_doc answers 403 when the user lacks ``api_doc.group_allow_doc`` or read access
+    and 404 for an unknown model (``api_doc/controllers/api_doc.py`` @ 19.0). A 429 is
+    throttling and clears on retry like a 5xx.
+    """
+    return 400 <= status_code < 500 and status_code != RATE_LIMIT_STATUS
 
 
 def _retry_after_delay(header_value: str | None) -> float:
@@ -347,7 +384,9 @@ def load_config() -> dict[str, str]:
     for env_path in env_paths:
         if os.path.exists(env_path):
             logger.info("Loading config from: %s", env_path)
-            load_dotenv(dotenv_path=env_path, override=True)
+            # The process environment wins: a file must not undo a setting given at
+            # launch (MCP_READ_ONLY=true on the command line or by the container).
+            load_dotenv(dotenv_path=env_path, override=False)
             break
 
     # Check environment variables

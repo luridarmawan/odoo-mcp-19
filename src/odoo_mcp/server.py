@@ -29,7 +29,7 @@ from fastmcp.dependencies import Progress
 from . import prompts as _prompts  # noqa: F401 -- import triggers prompt registration
 from . import resources as _resources  # noqa: F401 -- import triggers resource registration
 from .app import ODOO_ICON, mcp  # noqa: F401 -- mcp import triggers FastMCP setup
-from .arg_mapping import convert_args_to_v2
+from .arg_mapping import VERSION_SENSITIVE_METHODS, convert_args_to_v2
 from .constants import (
     _READ_RESOURCE_MAX_CHARS,
     COMPACT_FIELD_ATTRIBUTES,
@@ -60,8 +60,10 @@ from .safety import (
 from .safety_profile import get_profile
 from .user_clients import current_role
 from .utils import (
+    _dumps,
     _get_live_doc,
     _track_model_issue,
+    fit_json_to_budget,
     get_error_suggestion,
     get_fields_for_model,
 )
@@ -232,6 +234,10 @@ def _parse_json_args(args_json: str | None, kwargs_json: str | None) -> tuple[li
             return [], {}, f"Invalid kwargs_json: {e}"
         if not isinstance(kwargs, dict):
             return [], {}, "kwargs_json must be a JSON object"
+        # Odoo builds its context with dict(context), so a list of pairs would be one
+        # there while every check here reads a dict.
+        if kwargs.get("context") is not None and not isinstance(kwargs["context"], dict):
+            return [], {}, "kwargs_json 'context' must be a JSON object"
     merged_ctx = _merge_context(kwargs.get("context"))
     if merged_ctx is not None:
         kwargs = {**kwargs, "context": merged_ctx}
@@ -371,7 +377,8 @@ def _classify_and_gate(
         return (
             ExecuteMethodResponse(
                 success=False,
-                pending_confirmation=True,
+                # Blocked is final: no token exists, so the call is not pending.
+                pending_confirmation=False,
                 safety=classification,
                 error=classification.blocked_reason,
                 hint="Use the Odoo web interface instead.",
@@ -437,26 +444,64 @@ def _classify_and_gate(
 
 
 def _apply_search_defaults(method: str, args: list, kwargs: dict) -> tuple[list, dict]:
-    """Default/cap the search limit and unwrap a double-wrapped ``[[domain]]``."""
-    if method in ("search", "search_read"):
-        if "limit" not in kwargs:
-            kwargs = {**kwargs, "limit": DEFAULT_LIMIT}
-            logger.debug("Applied default limit=%d", DEFAULT_LIMIT)
-        elif kwargs.get("limit", 0) > MAX_LIMIT:
-            kwargs = {**kwargs, "limit": MAX_LIMIT}
-            logger.debug("Capped limit to %d", MAX_LIMIT)
+    """Default/cap the search limit and unwrap a double-wrapped ``[[domain]]``.
+
+    ``search`` / ``search_read`` come back as named arguments only, so a limit given
+    positionally is seen (and capped) like one given by name.
+    """
     if method in ("search", "search_read", "search_count") and args:
         domain = args[0]
         if isinstance(domain, list) and len(domain) == 1 and isinstance(domain[0], list):
             if domain[0] and isinstance(domain[0][0], list):
                 args = [domain[0], *args[1:]]
+    if method in ("search", "search_read"):
+        kwargs = convert_args_to_v2(method, tuple(args), kwargs)
+        kwargs["limit"] = _bounded_limit(kwargs.get("limit"))
+        args = []
     return args, kwargs
+
+
+def _bounded_limit(limit: Any) -> int:
+    """The limit to send: the default unless ``limit`` is a positive int, capped at MAX_LIMIT.
+
+    Odoo adds LIMIT only for a truthy value, so 0, false and null mean "every record".
+    Any other non-integer is an error: sending the default instead would return more
+    than a limit of "10" asked for.
+    """
+    if limit is None or limit is False:
+        return DEFAULT_LIMIT
+    if isinstance(limit, bool) or not isinstance(limit, int):
+        raise ValueError(f"'limit' must be an integer, got {limit!r}.")
+    if limit <= 0:
+        return DEFAULT_LIMIT
+    return min(limit, MAX_LIMIT)
+
+
+def _full_page_note(method: str, kwargs: dict, result: Any) -> str | None:
+    """Say that more records may exist when a search returned exactly its limit."""
+    if method not in ("search", "search_read") or not isinstance(result, list):
+        return None
+    limit = kwargs.get("limit")
+    if len(result) != limit:
+        return None
+    offset = kwargs.get("offset")
+    next_offset = limit + (offset if isinstance(offset, int) and not isinstance(offset, bool) else 0)
+    return (
+        f"Returned {limit} records, which is the limit sent: more may match. A limit of 0, false or null "
+        f"is not 'no limit' here (default {DEFAULT_LIMIT}, maximum {MAX_LIMIT}). Fetch the next page with "
+        f'"offset": {next_offset} and a stable "order" (e.g. "id"), until a page is shorter than the '
+        f"limit; search_count gives the total. See odoo://pagination."
+    )
 
 
 def _search_read_fallback(
     odoo: Any, model: str, kwargs: dict, error_msg: str, start_time: float
 ) -> ExecuteMethodResponse:
-    """Retry a failed ``search_read`` as ``search`` + ``read`` and record the runtime issue."""
+    """Retry a failed ``search_read`` as ``search`` + ``read`` and record the runtime issue.
+
+    ``kwargs`` is the named form ``_apply_search_defaults`` built: reading the raw
+    kwargs turned a positional domain into [] and returned unfiltered records.
+    """
     domain = kwargs.get("domain", [])
     fields = kwargs.get("fields", [])
     context = kwargs.get("context")
@@ -509,7 +554,18 @@ def _search_read_fallback(
 
 
 _MISSING_METHOD_PATTERNS = ("the method", "does not exist")
-_FIELD_ERROR_PATTERNS = ("invalid field", "unknown field", "field_get", "keyerror", "no field", "does not exist")
+# Local refusal of a method removed after 19.0 (arg_mapping): it already names the replacement.
+_VERSION_REFUSAL_PATTERN = "does not exist on odoo"
+# Odoo's JSON-2 controller: "the model 'x.y' does not exist".
+_MISSING_MODEL_RE = re.compile(r"the model '[^']+' does not exist")
+# No bare "does not exist": it is also in "the model ... does not exist", in version refusals
+# and in "Record does not exist or has been deleted", none of which is about a field name.
+_FIELD_ERROR_PATTERNS = ("invalid field", "unknown field", "field_get", "keyerror", "no field")
+
+
+def _is_field_error(error_msg: str) -> bool:
+    lowered = error_msg.lower()
+    return any(p in lowered for p in _FIELD_ERROR_PATTERNS)
 
 
 def _failure_response(model: str, method: str, error_msg: str, start_time: float) -> ExecuteMethodResponse:
@@ -517,17 +573,19 @@ def _failure_response(model: str, method: str, error_msg: str, start_time: float
     suggestion = get_error_suggestion(error_msg, model, method)
     hint = None
     lowered = error_msg.lower()
-    if all(p in lowered for p in _MISSING_METHOD_PATTERNS):
-        # "The method 'res.partner.read_group' does not exist" also contains a
-        # field-error pattern; it is about the method, not a field.
+    if _VERSION_REFUSAL_PATTERN in lowered:
+        hint = None  # the error itself names the replacement and odoo://api/version-drift
+    elif _MISSING_MODEL_RE.search(lowered):
+        hint = "Read odoo://find-model/{concept} to find the model by what it holds, or odoo://models for the list."
+    elif all(p in lowered for p in _MISSING_METHOD_PATTERNS):
         hint = (
             f"'{method}' does not exist on '{model}' in this Odoo version. Read odoo://methods/{model} for the "
             f"methods that exist, or odoo://api/version-drift for renamed and removed ones."
         )
-    elif any(p in lowered for p in _FIELD_ERROR_PATTERNS):
+    elif _is_field_error(error_msg):
         hint = (
-            f"Field name error detected. Read odoo://model/{model}/fields to get exact field names, "
-            f"or odoo://model/{model}/schema for full details."
+            f"Field name error detected. Read odoo://model/{model}/fields to get exact field names "
+            f"(odoo://model/{model}/quick-schema for the short list)."
         )
     elif suggestion:
         hint = f"Check odoo://methods/{model} or odoo://module-knowledge for special methods"
@@ -571,8 +629,8 @@ _tool_icons = [ODOO_ICON] if ODOO_ICON else None
 
     RELATIONAL FIELD WRITES (critical -- wrong syntax = silent failure):
     - Many2one: ALWAYS numeric ID, never name. Use resolve_json to auto-resolve.
-    - Many2many: (4, id) link, (3, id) unlink, (6, 0, [ids]) replace all, (5, 0, 0) clear
-    - One2many: (0, 0, {vals}) create child, (1, id, {vals}) update, (2, id, 0) delete
+    - Many2many: [4, id] link, [3, id] unlink, [6, 0, [ids]] replace all, [5, 0, 0] clear
+    - One2many: [0, 0, {vals}] create child, [1, id, {vals}] update, [2, id, 0] delete
 
     DATE/DATETIME FORMATS (wrong format = 500 or silent failure):
     - date fields: "YYYY-MM-DD" (e.g. "2026-04-10")
@@ -589,7 +647,7 @@ _tool_icons = [ODOO_ICON] if ODOO_ICON else None
     - odoo://model/{model}/fields - Lightweight field list (e.g. odoo://model/res.partner/fields)
     - odoo://model/{model}/workflow - State machine transitions (e.g. odoo://model/sale.order/workflow)
     - odoo://bundle/{models} - Batch quick-schema for N models (e.g. odoo://bundle/res.partner,sale.order)
-    - odoo://session-bootstrap - Bootstrap conversation with schemas + workflows
+    - odoo://session-bootstrap - Bootstrap conversation: writable fields + workflows
     - odoo://methods/{model} - Available methods (e.g. odoo://methods/crm.lead)
     - odoo://actions/{model} - Discover actions (e.g. odoo://actions/sale.order)
     - odoo://model/{model}/docs - Rich docs with help text
@@ -612,7 +670,7 @@ _tool_icons = [ODOO_ICON] if ODOO_ICON else None
     annotations={
         "title": "Execute Odoo Method",
         "readOnlyHint": False,
-        "destructiveHint": False,
+        "destructiveHint": True,
         "idempotentHint": False,
         "openWorldHint": True,
     },
@@ -636,7 +694,9 @@ def execute_method(
         method: Method name (e.g., 'search_read', 'create')
         args_json: JSON array of positional arguments
         kwargs_json: JSON object of keyword arguments
-        confirmed: Set to true to bypass safety confirmation
+        confirmed: Set to true together with confirmation_token to confirm a gated call; alone it is refused
+        confirmation_token: Single-use token from the hint of the gated response (valid 120 s, bound to these
+            exact arguments)
         resolve_json: JSON object to auto-resolve Many2one names to IDs.
             Format: '{"field_name": {"model": "target.model", "search": "name to find"}}'
             Resolves via name_search before execution. Errors if 0 or >1 matches.
@@ -695,9 +755,11 @@ def execute_method(
             return rejected
 
         # Reject a payload JSON-2 cannot express (unmappable positional, parameter
-        # given twice) before the gate: no token is spent on a call that cannot be sent,
-        # and the gate never classifies a payload that differs from the one sent.
-        convert_args_to_v2(method, tuple(args), kwargs)
+        # given twice, a method the server removed) before the gate: no token is spent on a
+        # call that cannot be sent, and the gate never classifies a payload that differs
+        # from the one sent.
+        version = odoo.server_version() if method in VERSION_SENSITIVE_METHODS else None
+        convert_args_to_v2(method, tuple(args), kwargs, version)
 
         gated, classification = _classify_and_gate(
             odoo, model, method, args, kwargs, confirmed, confirmation_token, start_time
@@ -707,16 +769,28 @@ def execute_method(
 
         args, kwargs = _apply_search_defaults(method, args, kwargs)
         args, kwargs = convert_markdown_payload(model, method, args, kwargs, _fields_loader(odoo))
-        result = odoo.execute_method(model, method, *args, **kwargs)
+        try:
+            result = odoo.execute_method(model, method, *args, **kwargs)
+        except Exception as e:
+            # Only an error from the Odoo call itself may start the fallback: a local
+            # validation message can contain "500" too ('limit' ... got '1500').
+            error_msg = str(e)
+            # Odoo's "Invalid field ..." fails the same way in search + read: report it once, with the
+            # field hint. Other field-shaped 500s (a computed field's search) are what the fallback is for.
+            server_error = "500" in error_msg or "Internal Server Error" in error_msg
+            if method == "search_read" and server_error and "invalid field" not in error_msg.lower():
+                return _search_read_fallback(odoo, model, kwargs, error_msg, start_time)
+            raise
         return ExecuteMethodResponse(
-            success=True, result=result, safety=classification, execution_time_ms=_elapsed_ms(start_time)
+            success=True,
+            result=result,
+            note=_full_page_note(method, kwargs, result),
+            safety=classification,
+            execution_time_ms=_elapsed_ms(start_time),
         )
 
     except Exception as e:
-        error_msg = str(e)
-        if method == "search_read" and ("500" in error_msg or "Internal Server Error" in error_msg):
-            return _search_read_fallback(odoo, model, kwargs, error_msg, start_time)
-        return _failure_response(model, method, error_msg, start_time)
+        return _failure_response(model, method, str(e), start_time)
 
 
 # ----- batch_execute phases -----
@@ -787,7 +861,7 @@ def _batch_safety_gate(
             start_time,
             success=False,
             error=f"Batch contains blocked operations on: {blocked_models}. Remove them and retry.",
-            pending_confirmation=True,
+            pending_confirmation=False,
             safety_preview=classifications,
             overall_risk=overall_risk.value,
         )
@@ -844,9 +918,14 @@ async def _run_batch_operation(odoo: Any, idx: int, op: Dict[str, Any]) -> Batch
     """Parse, then execute one operation off the loop thread; never raises."""
     try:
         model, method, args, kwargs = _parse_batch_operation(idx, op)
+        # Same default and cap as execute_method: a batched search_read without a limit
+        # used to return the whole table.
+        args, kwargs = _apply_search_defaults(method, args, kwargs)
         args, kwargs = await _run_blocking(convert_markdown_payload, model, method, args, kwargs, _fields_loader(odoo))
         result = await _run_blocking(odoo.execute_method, model, method, *args, **kwargs)
-        return BatchOperationResult(operation_index=idx, success=True, result=result)
+        return BatchOperationResult(
+            operation_index=idx, success=True, result=result, note=_full_page_note(method, kwargs, result)
+        )
     except Exception as e:
         return BatchOperationResult(operation_index=idx, success=False, error=str(e))
 
@@ -865,7 +944,7 @@ async def _run_batch_operation(odoo: Any, idx: int, op: Dict[str, Any]) -> Batch
     annotations={
         "title": "Batch Execute",
         "readOnlyHint": False,
-        "destructiveHint": False,
+        "destructiveHint": True,
         "idempotentHint": False,
         "openWorldHint": True,
     },
@@ -889,9 +968,17 @@ async def batch_execute(
             - args_json: str (optional)
             - kwargs_json: str (optional)
         atomic: If True, fail fast on first error
-        confirmed: Set to true to bypass safety confirmation
+        confirmed: Set to true together with confirmation_token to confirm a gated call; alone it is refused
+        confirmation_token: Single-use token from the error of the gated response (valid 120 s, bound to this
+            exact operations list)
     """
     start_time = time.time()
+
+    if not operations:
+        # Docket refuses a progress total below 1 with a bare ValueError.
+        return _batch_response(
+            operations, [], start_time, success=False, error="'operations' is empty: pass at least one operation."
+        )
 
     rejected = _batch_read_only_rejection(operations, start_time)
     if rejected:
@@ -987,6 +1074,13 @@ _RESOURCE_ROUTES: list[tuple[re.Pattern[str], Any, list[str]]] = [
 ]
 
 
+_TRUNCATION_HINT = (
+    "Items were dropped to fit max_chars; _dropped lists where (kept / of). Read a narrower resource: "
+    "odoo://find-model/{concept} for the model lists, odoo://model/{model}/quick-schema for fields, "
+    "odoo://module-knowledge/{name} for one module. max_chars=0 returns everything."
+)
+
+
 @mcp.tool(
     description="""Read any odoo:// resource by URI. Use this for schema discovery, method lookup, guides, etc.
 
@@ -1000,7 +1094,7 @@ _RESOURCE_ROUTES: list[tuple[re.Pattern[str], Any, list[str]]] = [
 
     Batch operations:
     - odoo://bundle/{models} - Quick-schema for N models in one call (e.g. odoo://bundle/res.partner,sale.order)
-    - odoo://session-bootstrap - Bootstrap conversation with schemas + workflows for common models
+    - odoo://session-bootstrap - Bootstrap conversation: writable fields + workflows for common models
 
     Other useful resources:
     - odoo://model/{model}/workflow - State machine transitions
@@ -1022,9 +1116,11 @@ def read_resource(uri: str, max_chars: int = _READ_RESOURCE_MAX_CHARS) -> str:
     Parameters:
         uri: Resource URI (e.g. 'odoo://model/res.partner/fields')
         max_chars: Max output length in characters (default: 15000). Set to 0 for unlimited.
+            A longer payload stays valid JSON: trailing items of its largest collection are
+            dropped and a leading `_truncated` / `_dropped` marker says which and how many.
     """
     if not uri.startswith("odoo://"):
-        return json.dumps({"error": "Invalid URI: must start with odoo://", "uri": uri})
+        return _dumps({"error": "Invalid URI: must start with odoo://", "uri": uri})
 
     for pattern, handler, param_names in _RESOURCE_ROUTES:
         match = pattern.match(uri)
@@ -1032,21 +1128,15 @@ def read_resource(uri: str, max_chars: int = _READ_RESOURCE_MAX_CHARS) -> str:
             args = dict(zip(param_names, match.groups()))
             result = handler(**args)
             if max_chars and len(result) > max_chars:
-                truncated = result[:max_chars]
-                warning = json.dumps(
-                    {
-                        "_truncated": True,
-                        "_total_chars": len(result),
-                        "_returned_chars": max_chars,
-                        "_hint": f"Output truncated from {len(result):,} to {max_chars:,} chars. "
-                        f"Use max_chars=0 for full output, or use narrower queries "
-                        f"(e.g. odoo://model/{{model}}/fields instead of /schema).",
-                    }
-                )
-                return truncated + "\n\n" + warning
+                fitted = fit_json_to_budget(result, max_chars, _TRUNCATION_HINT)
+                if fitted is not None:
+                    return fitted
+                # Not JSON (no resource does this today): a plain cut, with the marker after it.
+                marker = _dumps({"_truncated": True, "_total_chars": len(result), "_hint": _TRUNCATION_HINT})
+                return result[:max_chars] + "\n\n" + marker
             return result
 
-    return json.dumps(
+    return _dumps(
         {
             "error": f"Unknown resource URI: {uri}",
             "hint": "Use odoo://templates to list all available resource URIs",
@@ -1057,6 +1147,5 @@ def read_resource(uri: str, max_chars: int = _READ_RESOURCE_MAX_CHARS) -> str:
                 "odoo://find-model/invoice",
                 "odoo://domain-syntax",
             ],
-        },
-        indent=2,
+        }
     )

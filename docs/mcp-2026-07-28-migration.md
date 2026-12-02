@@ -1,6 +1,6 @@
 # Migrating to MCP 2026-07-28 / FastMCP 4.x
 
-**Status**: done on 2026-09-30 against `4.0.10` — the server now runs on `fastmcp[tasks]>=4.1.5,<5`
+**Status**: done on 2026-09-30 against `4.0.10` — the server now runs on `fastmcp[tasks]>=4.2.3,<5` (Python 3.11+)
 and answers both MCP `2026-07-28` and `2025-11-25`, negotiated per connection.
 **Written**: 2026-08-07, against FastMCP `4.0.0b2` and MCP spec `2026-07-28` (final).
 
@@ -142,7 +142,7 @@ This server is unusually well suited to result caching. It exposes **27 discover
 serving near-static schema data — `quick-schema`, `fields`, `schema`, `workflow`, `bundle`,
 `session-bootstrap`, plus the reference docs (`domain-syntax`, `aggregation`, `pagination`,
 `hierarchical`) which are effectively immutable between releases. The server already runs a
-`_DOC_CACHE` (5-min TTL, 100-entry LRU) internally; `ttlMs` extends that saving to the client
+`_DOC_CACHE` (5-min TTL, 100 entries) internally; `ttlMs` extends that saving to the client
 and removes the round-trip entirely rather than just the Odoo call.
 
 Suggested tiering when this is implemented:

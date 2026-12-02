@@ -7,9 +7,184 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **`docker-compose.yml` has a healthcheck.** Every 60 s a Python one-liner requests `/mcp`
+  inside the container: any answer below 500 is healthy (an unauthenticated probe gets 401), a
+  5xx, a refused connection or a 5 s timeout is not, so a hung event loop shows as `unhealthy`
+  in `docker ps`. It is in the compose file and not the Dockerfile, whose default command is
+  STDIO. Docker reports the state only; it does not restart the container.
+
 ### Changed
-- **FastMCP floor raised to `fastmcp[tasks]>=4.1.5,<5`** (was `>=4.0.10`), the version a fresh
-  install resolves to and the suite is run against.
+- **`odoo://session-bootstrap` is a digest that fits one default `read_resource`.** It was five
+  full quick-schemas, 60 KB against a 15 000-char budget: a bridge client received a quarter of
+  it. Each model now gets `required`, `writable` (writable fields grouped by type, relational
+  ones with their comodel, required first then Odoo's definition order), `state_values`,
+  `field_count`, `writable_total` and `writable_shown`. Readonly fields and the chatter / activity / portal mixin
+  fields are left to `odoo://model/{model}/quick-schema`. The per-model cap starts at 120 fields
+  and is lowered until the payload is under 14 000 chars (just under it on Odoo 19.3 with the default
+  five models, 36 to 83 fields each). **The `schemas.{model}.fields` map is gone**; a client that
+  read it should read `odoo://bundle/{models}`.
+
+### Fixed
+- **A truncated `read_resource` answer is valid JSON.** A payload over `max_chars` was cut at a
+  character offset, followed by a second JSON document: no parser accepted it, and ten of the 38
+  resources are over the default on a real instance. Trailing items of the collection that
+  stands out are now dropped instead (the field map of a schema, the model list of a catalogue), and a leading
+  `_truncated` / `_total_chars` / `_dropped` marker names each trimmed path with `kept` and `of`.
+  `_returned_chars` is gone. `max_chars=0` still returns everything.
+- **The handshake reports this server's version.** `serverInfo.version` was FastMCP's (`4.2.6`);
+  it is now `odoo_mcp.__version__`.
+- **`execute_method` and `batch_execute` are declared destructive.** Both run `unlink` yet carried
+  `destructiveHint: false`. The confirmation gate does not depend on the annotation.
+- **A batched search has the limit of a single one.** `batch_execute` skipped the default (100) and
+  the cap (1000): one `search_read` without a limit returned 6 989 partners, 300 KB. Each operation
+  now goes through `_apply_search_defaults`, and a full page says so in the new `note` field of its
+  result.
+- **An empty batch is refused with its own message** instead of Docket's "Total must be at least 1".
+- **Error hints match the error.** "Field name error detected" was attached to version refusals
+  (`read_group`, `toggle_active`), to an unknown model and to "Record does not exist", because the
+  pattern list held a bare "does not exist". An unknown model now points at `odoo://find-model`.
+  A `search_read` that fails on `Invalid field` is no longer retried as `search` + `read` (same
+  failure, twice the time, no field hint): it is reported once with the hint.
+- **A blocked call is not pending.** A refused write on a blocked model returned
+  `pending_confirmation: true` although no token will ever exist; it is now `false` for
+  `execute_method` and `batch_execute`.
+- **`confirmation_token` is described** in both tool schemas.
+- **Prompts recommend calls that run and answer the question.** Each recipe was executed on Odoo
+  Online 19.3. `inventory-check` filters `location_id.usage = internal` (it summed real stock with
+  customer, supplier, production and inventory-adjustment locations) and reads `reserved_quantity`.
+  `ar-aging-report` filters `state = posted` (cancelled invoices were counted), sums
+  `amount_residual_signed` (`amount_residual` mixes invoice currencies) and adds the `search_read`
+  that fetches `invoice_date_due`, without which no aging bucket can be computed.
+  `aggregation-report` says its examples are sale.order's instead of presenting them as the
+  requested model's. `hierarchical-query` no longer reads `child_id`, which res.partner lacks.
+  `search-records` and `odoo-api-reference` point at `quick-schema` instead of the ~190 KB
+  `/schema`, write x2many commands and domains as JSON lists, and mention `resolve_json`;
+  `paginated-search` replaces an invalid Python loop with steps.
+- **Time off state machine matches Odoo 19.** `hr.leave` listed a `draft` state and an
+  `action_confirm` transition; neither exists (19.0 source and Odoo Online 19.3). It now has
+  `confirm`, `validate1`, `validate`, `refuse`, `cancel`, says when `action_approve` stops at
+  `validate1` (two approvals, caller not a Time Off officer), adds approving a refused request and
+  `action_back_to_approval`, and notes that `action_cancel` only returns the cancel wizard.
+- **Two knowledge entries named the wrong model.** `action_view_invoice` is removed from
+  `account.move` (it exists on `sale.order` and `purchase.order`), and the hierarchical model
+  `documents.folder`, which does not exist, becomes `documents.document` with `folder_id`; the
+  account hierarchy is `account.group`, not `account.account`. x2many commands are written as JSON
+  lists everywhere (`[0, 0, {...}]`), no longer as Python tuples.
+- **Chatter recipes post with `message_post`.** `send_message`, the `mail` and `discuss` module
+  knowledge said to create `mail.message` directly because `message_post` "fails via JSON-2",
+  with `subtype_id` 1 / 2 hard-coded. That path notifies nobody. They now give `message_post` with
+  `body_is_html: true` and `subtype_xmlid`, and `odoo://api/mail-thread` gains `who_is_notified`:
+  the subtype and the `partner_ids` decide who is notified (`mail.mt_note` reaches only the
+  `partner_ids` passed by default, `mail.mt_comment` notifies every follower, customers included),
+  `message_type` does not change the recipients, and the created `mail.message` is to be read back
+  to confirm. Both `mail.mt_note` forms were posted and read back on Odoo Online 19.3.
+- **Invoicing recipe uses the wizard.** `create_invoice_from_order`, `odoo://workflows` and the
+  `sale` module knowledge pointed at `sale.order._create_invoices`, a private method JSON-2
+  refuses. They now give `sale.advance.payment.inv`: create it with `sale_order_ids`, then call
+  `create_invoices` on the wizard id. Run on Odoo Online 19.3: it returns a window action and
+  leaves a draft invoice in `sale.order.invoice_ids`; the private call answers 403.
+  Both rewritten recipes are `steps` lists, which `odoo://actions/{model}` now shows.
+- **`sale.order` and `purchase.order` workflows no longer list a `done` state.** Odoo 19 has
+  none: locking sets the `locked` boolean, now listed under `flags`, and a locked order refuses
+  cancellation. `purchase.order` gains `to approve`, `button_approve` and `button_draft`, and
+  loses its `draft → sent` transition by `action_rfq_send`, which only opens the e-mail composer.
+  `sale.order` gains `action_draft`.
+- **`hr.contract` → `hr.version`** in `model_to_module`: the model does not exist in Odoo 19.
+- **`odoo://session-bootstrap` was empty under docker-compose.** Compose forwards an unset
+  `MCP_BOOTSTRAP_MODELS` as an empty string, which was read instead of the default list.
+- **`confirmed` is no longer described as a bypass** in `execute_method` and `batch_execute`: it
+  is refused without the `confirmation_token`.
+
+## [2.3.0] - 2026-11-21
+
+### Changed
+- **Python 3.11+ and `fastmcp[tasks]>=4.2.3,<5`** (were 3.10+ and `>=4.0.10`). FastMCP 4.2.0
+  requires Python 3.11, so a 3.10 install silently resolved the 4.1.x line while 3.11+ resolved
+  4.2.x: CI was testing two FastMCP lines. 4.2.3 brings the 4.1.7 and 4.2.1 security fixes
+  (Authlib and joserfc floors, `required_scopes` kept with a custom token verifier) and
+  `pydocket>=0.29.1` for the tasks extension. `test_dependency_pins.py` now also fails if
+  `requires-python` admits a Python the FastMCP floor cannot install, or if the CI matrix and
+  the classifiers drift apart.
+- **Every `odoo://` resource is served as compact JSON** (`utils._dumps`). 48 serializer calls
+  were still indented: 26 % fewer characters across the static guides, 37 % on
+  `odoo://model/{m}/fields`. A 150-field `/fields` (20 204 → 12 829 chars) now fits under the
+  15 000-char `read_resource` cap instead of being truncated. A test reads one URI per bridge
+  route.
+- **The `odoo://api-index` cache keeps only the compact catalogue** (`get_compact_api_index`,
+  formerly `get_live_api_index`). It stored the raw `/doc-bearer/index.json` (~2 MB per
+  identity, up to 20 identities) and recompacted it on every read.
+- **Odoo's refusal of a `/doc-bearer/` document is cached for 60 s** (`_DOC_NEGATIVE_TTL`), for
+  model docs and the API index alike. An API user without `api_doc.group_allow_doc` paid a
+  failing request on each `odoo://methods/{model}` read, private-method check and
+  `odoo://api-index` read. Only answers a retry would not change are cached: a 403, a 404, or a 200 without a document. They are stored apart,
+  so a run of unknown models cannot evict cached documents. `OdooClient.get_model_doc` and
+  `get_api_index` now raise on network errors, 429 and 5xx instead of returning None, and those
+  are retried on the next call.
+
+### Added
+- **The server reads the connected Odoo version** (`OdooClient.server_version`, from
+  `GET /web/version`, which needs no group or access right; kept an hour so an Odoo Online
+  upgrade is picked up without a restart) and adapts the calls whose shape changed:
+  - `read_group` is sent with the 20.0 signature on Odoo 20 (`groupby`, `aggregates`, `having`,
+    `order`), and refused with its replacement on saas-19.1 to 19.4, where it does not exist.
+  - `check_access_rights`, `check_access_rule` and `toggle_active` are refused after 19.0 with
+    their replacement (`has_access`, `action_archive`), before any request or confirmation token.
+  - `odoo://methods/{model}` lists only the methods the connected server has, with their
+    parameters for that version.
+  The version is read only for those methods; an unreadable version keeps the 19.0 tables.
+- **A hint for `401 Invalid apikey`**: the key is wrong, revoked or expired, or its scope does not
+  fit. Up to Odoo 19.3 JSON-2 takes a key without a scope or with scope `rpc`; from 19.4 only `rpc`
+  (`res_users._check_apikey_credentials`). It matches Odoo's message, not a bare `401`, which also
+  appears in record ids and URLs.
+
+### Security
+- **`base.import.module` and `base.module.install.review` are blocked.** Both install modules
+  without naming `ir.module.module`: the first loads a zip's data files, `.sql` ones through
+  `cr.execute` (`base_import_module` is auto-installed on every database), the second calls
+  `button_immediate_install()`. They classified as MEDIUM, for every role.
+- **A command list in a `default_<field>` context key is refused**, whatever the called model.
+  Odoo applies context defaults to every record the request creates:
+  `hr.employee.action_create_users` with `default_group_ids` created a `res.users` carrying the
+  injected groups, and `res.company.create` with `default_user_ids` repointed a user's partner
+  through the partner it creates, while the classifier only checked the key against the called
+  model. Pass the value in the record values instead.
+- **A `context` that is not a JSON object is refused**, by both tools. Odoo builds its context
+  with `dict(context)`, so a list of pairs carried `default_*` keys no check read.
+- **`load` column paths are split like Odoo splits them.** `user_ids:id` and `user_ids.id` are
+  `user_ids/id` and `user_ids/.id` to Odoo (`fix_import_export_id_paths`); the check split on
+  `/` only, so both reached `res.users` as a plain MEDIUM `load`.
+- **`website.page` and `website.controller.page` are privileged models.** Both `_inherits`
+  `ir.ui.view`, so a write on a page writes the view's `arch` and `inherit_id`: they were a way
+  around the `ir.ui.view` rule. Every side-effect call on them now confirms in every mode for
+  `admin` and single-user sessions, and any other registry role is refused.
+- **The process environment wins over a `.env` file.** `load_config()` loaded it with
+  `override=True`, after startup, so `MCP_READ_ONLY=false` in `.env` undid
+  `MCP_READ_ONLY=true` given at launch. A variable set in both places now keeps its
+  environment value; `.env` only fills what the environment leaves unset.
+- **`docker-compose.yml` forwards `MCP_READ_ONLY`, `MCP_WRITE_ALLOWLIST` and
+  `MCP_VALIDATE_PAYLOADS`.** Compose reads `.env` for interpolation only, so
+  `MCP_READ_ONLY=true` there left writes enabled in the container.
+
+### Fixed
+- **The `search_read` fallback keeps a positional domain and field list.** It read `kwargs`
+  only: after a 500, a call with the domain in `args_json` ran `search(domain=[])` and returned
+  up to 100 unfiltered records, every field, as a success.
+- **`search` / `search_read` limits.** A positional limit failed with "received 'limit' both
+  positionally and by name" (the default was added by name next to it), `"limit": null` raised
+  a `TypeError`, and `0` / `false` skipped the `MAX_LIMIT` cap and returned every record. The
+  limit is now read after positional and named arguments are merged: `0`, `false`, `null` and
+  negative values get the default, any other non-integer is an error, and the cap applies to
+  both spellings. `execute_method` only: `batch_execute` still applies no search defaults.
+- **A search that returns exactly its limit says so.** `execute_method` sets `note` on a full
+  `search` / `search_read` page (more records may match, next offset, stable `order`), so a
+  result cut at the default or the cap no longer looks complete. `odoo://pagination` states
+  that there is no "no limit" and asks for an order ending on a unique field.
+- **The FastMCP floor test no longer fails on upstream releases.** It compared the floor with
+  the installed FastMCP, which follows upstream because CI has no lockfile, so a new release
+  could fail the build with nothing changed in this repo.
+  `test_fastmcp_floor_not_below_tested_baseline` now checks against a fixed version, and
+  `test_installed_fastmcp_is_within_declared_constraint` catches an environment below the floor.
 
 ## [2.2.0] - 2026-10-05
 

@@ -122,7 +122,7 @@ PRIVATE_METHOD_HINTS = {
 MODEL_STATE_MACHINES: Dict[str, Dict[str, Any]] = {
     "sale.order": {
         "state_field": "state",
-        "states": ["draft", "sent", "sale", "done", "cancel"],
+        "states": ["draft", "sent", "sale", "cancel"],
         "transitions": [
             {"from": "draft", "to": "sent", "method": "action_quotation_sent", "label": "Mark as Sent"},
             {
@@ -141,14 +141,31 @@ MODEL_STATE_MACHINES: Dict[str, Dict[str, Any]] = {
                 "side_effects": ["Creates delivery orders (stock.picking)", "Reserves stock"],
                 "irreversible": False,
             },
-            {"from": "sale", "to": "done", "method": "action_lock", "label": "Lock Order", "irreversible": False},
             {
                 "from": ["draft", "sent", "sale"],
                 "to": "cancel",
                 "method": "action_cancel",
                 "label": "Cancel",
                 "irreversible": False,
+                "note": "Refused on a locked order: action_unlock first.",
             },
+            {
+                "from": ["sent", "cancel"],
+                "to": "draft",
+                "method": "action_draft",
+                "label": "Set to Quotation",
+                "irreversible": False,
+            },
+        ],
+        # No 'done' state in Odoo 19: locking is the boolean below, the state stays 'sale'.
+        "flags": [
+            {
+                "field": "locked",
+                "set": "action_lock",
+                "unset": "action_unlock",
+                "label": "Lock Order",
+                "note": "action_confirm locks the order by itself when the 'Lock Confirmed Sales' setting is on.",
+            }
         ],
     },
     "account.move": {
@@ -237,9 +254,8 @@ MODEL_STATE_MACHINES: Dict[str, Dict[str, Any]] = {
     },
     "purchase.order": {
         "state_field": "state",
-        "states": ["draft", "sent", "purchase", "done", "cancel"],
+        "states": ["draft", "sent", "to approve", "purchase", "cancel"],
         "transitions": [
-            {"from": "draft", "to": "sent", "method": "action_rfq_send", "label": "Send RFQ", "irreversible": False},
             {
                 "from": ["draft", "sent"],
                 "to": "purchase",
@@ -247,22 +263,45 @@ MODEL_STATE_MACHINES: Dict[str, Dict[str, Any]] = {
                 "label": "Confirm Order",
                 "side_effects": ["Creates incoming receipt (stock.picking)"],
                 "irreversible": False,
+                "note": "With two-step approval (company setting), an order at or above the company's "
+                "approval amount confirmed by a non-manager goes to 'to approve' instead.",
             },
-            {"from": "purchase", "to": "done", "method": "button_lock", "label": "Lock", "irreversible": False},
             {
-                "from": ["draft", "sent", "purchase"],
+                "from": "to approve",
+                "to": "purchase",
+                "method": "button_approve",
+                "label": "Approve Order",
+                "side_effects": [
+                    "Creates incoming receipt (stock.picking)",
+                    "Locks the order when the company locks confirmed orders",
+                ],
+                "irreversible": False,
+                "note": "Does nothing and still returns {} when the caller may not approve: read the state back.",
+            },
+            {
+                "from": ["draft", "sent", "to approve", "purchase"],
                 "to": "cancel",
                 "method": "button_cancel",
                 "label": "Cancel",
                 "irreversible": False,
+                "note": "Refused on a locked order: button_unlock first.",
             },
+            {"from": "cancel", "to": "draft", "method": "button_draft", "label": "Set to Draft", "irreversible": False},
         ],
+        "notes": [
+            "No method only marks an RFQ as sent. action_rfq_send opens the e-mail composer and changes no "
+            "state; the order becomes 'sent' when that e-mail is posted or the quotation is printed "
+            "(print_quotation)."
+        ],
+        # No 'done' state in Odoo 19: locking is the boolean below, the state stays 'purchase'.
+        "flags": [{"field": "locked", "set": "button_lock", "unset": "button_unlock", "label": "Lock"}],
     },
     "hr.leave": {
+        # Odoo 19.0 source (hr_holidays/models/hr_leave.py), same states and methods on Odoo Online 19.3.
+        # There is no 'draft' state and no action_confirm: a request is created in 'confirm'.
         "state_field": "state",
-        "states": ["draft", "confirm", "validate1", "validate", "refuse"],
+        "states": ["confirm", "validate1", "validate", "refuse", "cancel"],
         "transitions": [
-            {"from": "draft", "to": "confirm", "method": "action_confirm", "label": "Confirm", "irreversible": False},
             {
                 "from": "confirm",
                 "to": "validate",
@@ -270,14 +309,48 @@ MODEL_STATE_MACHINES: Dict[str, Dict[str, Any]] = {
                 "label": "Approve",
                 "side_effects": ["Deducts leave allocation"],
                 "irreversible": False,
+                "note": (
+                    "When the time off type needs two approvals (validation_type 'both') and the caller is the "
+                    "employee's approver but not a Time Off officer, it stops at 'validate1'; an officer goes "
+                    "straight to 'validate'. Read the state back. Raises when the caller may not approve."
+                ),
             },
             {
-                "from": ["confirm", "validate"],
+                "from": "validate1",
+                "to": "validate",
+                "method": "action_approve",
+                "label": "Second Approval",
+                "side_effects": ["Deducts leave allocation"],
+                "irreversible": False,
+            },
+            {
+                "from": "refuse",
+                "to": "validate",
+                "method": "action_approve",
+                "label": "Approve a Refused Request",
+                "side_effects": ["Deducts leave allocation"],
+                "irreversible": False,
+                "note": "Time Off officers, and the approver on types validated by the manager only.",
+            },
+            {
+                "from": ["confirm", "validate1", "validate"],
                 "to": "refuse",
                 "method": "action_refuse",
                 "label": "Refuse",
                 "irreversible": False,
             },
+            {
+                "from": "validate",
+                "to": "confirm",
+                "method": "action_back_to_approval",
+                "label": "Back to Approval",
+                "irreversible": False,
+                "note": "Silently skips a request the caller may not send back: read the state back.",
+            },
+        ],
+        "notes": [
+            "action_cancel changes no state: it returns the hr.holidays.cancel.leave wizard action, "
+            "and the wizard sets 'cancel'.",
         ],
     },
 }
@@ -301,7 +374,8 @@ ERROR_CATEGORIES = {
         ],
     },
     "relational_filter": {
-        "patterns": ["relation", "join", "does not exist", "invalid field"],
+        # No "invalid field": execute_method reports that error directly, without the fallback.
+        "patterns": ["relation", "join", "does not exist"],
         "cause": "Relational/dot notation filter issue",
         "solutions": [
             "Avoid dot notation in domain (e.g., partner_id.name)",
@@ -365,11 +439,21 @@ _DOC_CACHE: Dict[tuple[Any, Any, str], tuple[float, dict]] = {}
 _DOC_CACHE_TTL = 300  # 5 minutes
 _DOC_CACHE_MAX_ENTRIES = 100
 _DOC_CACHE_LOCK = threading.Lock()
+# Answers without a document that a retry would not change — Odoo's refusals
+# (403: no api_doc.group_allow_doc or no read access; 404: unknown model) and a
+# 200 whose body is not a doc — by the same key -> time, under _DOC_CACHE_LOCK.
+# Kept apart, with their own _DOC_CACHE_MAX_ENTRIES cap, so a run of unknown models
+# cannot evict cached documents. Transient failures (network, 429, 5xx) are never recorded.
+_DOC_REFUSALS: Dict[tuple[Any, Any, str], float] = {}
+_DOC_NEGATIVE_TTL = 60  # a refusal is asked again after a minute
 
 # /doc-bearer/index.json is filtered by the caller's groups, so it is cached per
-# (url, username) — never shared across registry users. Same TTL as the docs.
-_API_INDEX_CACHE: Dict[tuple, tuple] = {}
-_API_INDEX_CACHE_MAX_ENTRIES = 20  # ~2 MB per entry on a full instance
+# (url, username) — never shared across registry users. Same TTLs as the docs.
+# Only the compact form (build_api_index) is kept: the raw index is ~2 MB on a
+# full instance, the compact one ~80 bytes per model.
+_API_INDEX_CACHE: Dict[tuple, tuple[float, dict]] = {}
+_API_INDEX_REFUSALS: Dict[tuple, float] = {}  # under _API_INDEX_CACHE_LOCK, like _DOC_REFUSALS
+_API_INDEX_CACHE_MAX_ENTRIES = 20
 _API_INDEX_CACHE_LOCK = threading.Lock()
 
 
@@ -444,6 +528,14 @@ COMPACT_FIELD_ATTRIBUTES: tuple[str, ...] = ("type", "string", "required", "read
 
 _DEFAULT_BOOTSTRAP_MODELS = "res.partner,sale.order,account.move,product.product,stock.picking"
 
+# odoo://session-bootstrap lists up to _BOOTSTRAP_MAX_FIELDS writable fields per model, then lowers
+# that cap until the payload is under _BOOTSTRAP_TARGET_CHARS — below the read_resource default
+# (_READ_RESOURCE_MAX_CHARS), so the bridge returns it whole. At _BOOTSTRAP_MIN_FIELDS it stops:
+# a long MCP_BOOTSTRAP_MODELS list can still exceed the target.
+_BOOTSTRAP_MAX_FIELDS = 120
+_BOOTSTRAP_MIN_FIELDS = 5
+_BOOTSTRAP_TARGET_CHARS = 14000
+
 
 # ----- Tool Registry for Code-First Pattern -----
 
@@ -453,7 +545,7 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
         "description": "Create a new sales quotation",
         "model": "sale.order",
         "workflow": ["find customer", "add products", "create order"],
-        "params": {"partner_id": "int", "order_line": "list of (0,0,{product_id, qty})"},
+        "params": {"partner_id": "int", "order_line": "list of [0, 0, {product_id, qty}]"},
     },
     "confirm_order": {
         "description": "Confirm a quotation to sales order",
@@ -462,10 +554,25 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
         "params": {"order_ids": "list of int"},
     },
     "create_invoice_from_order": {
-        "description": "Create invoice from confirmed sales order",
+        "description": "Create invoice from confirmed sales order (invoicing wizard, two calls)",
         "model": "sale.order",
-        "method": "_create_invoices",
-        "params": {"order_ids": "list of int"},
+        "params": {
+            "order_ids": "list of int",
+            "advance_payment_method": "'delivered' (regular invoice) | 'percentage' | 'fixed' (down payments)",
+            "amount": "float > 0, required for 'percentage'",
+            "fixed_amount": "float > 0, required for 'fixed'",
+        },
+        "steps": [
+            {
+                "model": "sale.advance.payment.inv",
+                "method": "create",
+                "vals_list": [{"sale_order_ids": [[6, 0, ["<order ids>"]]], "advance_payment_method": "delivered"}],
+            },
+            {"model": "sale.advance.payment.inv", "method": "create_invoices", "ids": ["<wizard id>"]},
+        ],
+        "note": "sale.order._create_invoices is private and cannot be called over JSON-2. A down payment takes "
+        "exactly one order. create_invoices returns a window action, not the invoices: read "
+        "sale.order.invoice_ids afterwards.",
     },
     # Accounting Operations
     "post_invoice": {
@@ -532,23 +639,40 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
     },
     # Communication
     "send_message": {
-        "description": "Post a message on a record (chatter)",
-        "model": "mail.message",
+        "description": "Post a message, internal note or system line on a record (chatter)",
+        "model": "mail.thread",
         "params": {
-            "model": "str (target model, e.g. 'res.partner')",
-            "res_id": "int (target record ID)",
+            "ids": "list of int (the record to post on)",
             "body": "html (message content)",
-            "message_type": "str REQUIRED: 'comment'|'notification'|'email'",
-            "subtype_id": "int (1=visible to followers, 2=internal note)",
+            "body_is_html": "true, otherwise the body is escaped as plain text (internal API user only)",
+            "message_type": "'comment' (written by a person) | 'notification' (grey system line): "
+            "does not change who is notified",
+            "subtype_xmlid": "'mail.mt_note' (internal note) | 'mail.mt_comment' (notifies followers)",
+            "partner_ids": "list of int (res.partner ids to notify explicitly, like @mentions)",
         },
-        "note": "Create mail.message directly. message_type is REQUIRED!",
-        "example": {
-            "model": "res.partner",
-            "res_id": 123,
-            "body": "<p>Hello!</p>",
-            "message_type": "comment",
-            "subtype_id": 1,
-        },
+        "steps": [
+            {
+                "model": "<the record's own model, e.g. res.partner>",
+                "method": "message_post",
+                "ids": [123],
+                "kwargs": {
+                    "body": "<p>Hello!</p>",
+                    "body_is_html": True,
+                    "message_type": "comment",
+                    "subtype_xmlid": "mail.mt_note",
+                },
+            },
+            {
+                "model": "mail.message",
+                "method": "read",
+                "ids": ["<id returned by message_post>"],
+                "fields": ["subtype_id", "notified_partner_ids"],
+            },
+        ],
+        "note": "mail.thread is the mixin: call message_post on the record's own model. The subtype and "
+        "partner_ids decide who is notified. mail.mt_comment notifies every follower subscribed to "
+        "Discussions, customers included: get the user's explicit approval first. Never create "
+        "mail.message directly: it notifies nobody. See odoo://api/mail-thread.",
     },
     "create_channel": {
         "description": "Create a discuss channel",
@@ -561,6 +685,11 @@ TOOL_REGISTRY: Dict[str, Dict[str, Any]] = {
 # ----- read_resource max chars -----
 
 _READ_RESOURCE_MAX_CHARS = 15000  # Safe default for Claude Desktop context window
+
+# ----- Connected Odoo version -----
+# OdooClient.server_version is read again after an hour, so an Odoo Online upgrade
+# (19.3 -> 19.4 happened without notice) reaches a long-running server.
+SERVER_VERSION_TTL = 3600
 
 # ----- HTTP rate-limit retry (Odoo SaaS answers request bursts with 429) -----
 # One retry only: a second 429 is raised so a throttled server can never turn

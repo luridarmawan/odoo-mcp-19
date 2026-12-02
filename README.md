@@ -46,7 +46,7 @@ layer blocks every non-safe method.
 | **Multi-user mode** | Per-user bearer keys and personal Odoo clients, so every write is attributed to a real person |
 | **Reference data** | 30 documented ORM methods, 13 modules with special-method knowledge, including the Enterprise AI module |
 
-Built on **FastMCP 4** (`>=4.1.5,<5`): one deployment speaks both **MCP 2026-07-28**
+Built on **FastMCP 4** (`>=4.2.3,<5`): one deployment speaks both **MCP 2026-07-28**
 (sessionless — any replica behind a plain load balancer can answer) and **MCP 2025-11-25**
 (session-based), negotiated per connection, so older clients keep working. Background tasks,
 progress tracking, icons and structured outputs are available in both. See the
@@ -60,7 +60,7 @@ client.
 
 ### Prerequisites
 
-- [Docker Desktop](https://www.docker.com/products/docker-desktop/) (recommended) **OR** Python 3.10+
+- [Docker Desktop](https://www.docker.com/products/docker-desktop/) (recommended) **OR** Python 3.11+
 - An Odoo 19+ instance with API access
 - An API key from your Odoo instance (**Preferences → Account Security → New API Key**)
 
@@ -286,7 +286,7 @@ token issued for `unlink([1])` and reuse it on `unlink([1, 2, …, 1000])`.
 | `odoo://model/{name}/workflow` | State machine transitions and side effects |
 | `odoo://model/{name}/docs` | Rich docs: labels, help text, selections |
 | `odoo://bundle/{models}` | Batch quick-schema for N models (max 10) |
-| `odoo://session-bootstrap` | Bootstrap: schemas + workflows for common models |
+| `odoo://session-bootstrap` | Bootstrap: writable fields by type + workflows for common models (fits one default `read_resource`) |
 | `odoo://record/{model}/{id}` | Get a specific record by ID |
 | `odoo://methods/{model}` | Available methods (enriched with live signatures) |
 | `odoo://docs/{model}` | Documentation URLs |
@@ -353,11 +353,11 @@ Pre-execution safety classification gates dangerous operations behind confirmati
 
 `ir.rule`, `ir.model.access`, `ir.access`, `ir.module.module`, `ir.config_parameter`, `res.users`, `res.groups`, `res.users.apikeys`, plus the models that act on one of those without naming it: password wizards (`change.password.*`), `res.config.settings`, `res.groups.privilege`, `ir.model.data`, `base_import.import`, the `base.module.*` wizards, mail servers, auth providers, portal wizards, and the credential / 2FA / session satellites of `res.users`.
 
-Only writes are blocked — reads stay open on every model, the connected Odoo account's rights decide what is readable. A blocked model is also protected against indirect writes: x2many commands, `default_<field>` context keys and `load` column paths that would create, change or delete its records through an allowed model (`res.partner.user_ids` → `res.users`) are refused. Every value shape Odoo turns into such a write is judged the same way: `null`/`false` on an x2many is Odoo's *clear* (which deletes the lines of a one2many whose inverse cascades), and a bare dict in an x2many list is a new record.
+Only writes are blocked — reads stay open on every model, the connected Odoo account's rights decide what is readable. A blocked model is also protected against indirect writes: x2many commands, `default_<field>` context keys and `load` column paths that would create, change or delete its records through an allowed model (`res.partner.user_ids` → `res.users`) are refused. A command list in a `default_<field>` context key is refused whatever the called model: Odoo applies context defaults to every record the call creates. Pass the value in the record values instead. Every value shape Odoo turns into such a write is judged the same way: `null`/`false` on an x2many is Odoo's *clear* (which deletes the lines of a one2many whose inverse cascades), and a bare dict in an x2many list is a new record.
 
 ### Privileged models (admin only, always confirm)
 
-`ir.actions.server`, `base.automation`, `ir.cron`, `ir.model`, `ir.model.fields`, `ir.default`, `ir.ui.view`
+`ir.actions.server`, `base.automation`, `ir.cron`, `ir.model`, `ir.model.fields`, `ir.default`, `ir.ui.view`, `website.page`, `website.controller.page`
 
 These run code or reshape the database. STDIO, the static `MCP_API_KEY` and the `admin` role may write to them — automations, scheduled actions, custom models and fields — and every side-effect call confirms, in every safety mode. Any other multi-user role is refused.
 
@@ -430,7 +430,7 @@ MCP_SAFETY_MODE=strict
 
 ### Session bootstrap
 
-`odoo://session-bootstrap` — One call to bootstrap a conversation with schemas + workflows for common models. Configure via `MCP_BOOTSTRAP_MODELS` env var.
+`odoo://session-bootstrap` — One call to bootstrap a conversation: for each common model, its writable fields grouped by type (relational ones with their comodel), the `state` values and the workflow. It is a digest sized to fit one default `read_resource` (15 000 chars); readonly fields and the rest are in `odoo://model/{model}/quick-schema`. Configure via `MCP_BOOTSTRAP_MODELS` env var — the more models, the fewer fields each one gets.
 
 ### Workflow
 
@@ -573,7 +573,7 @@ env `ODOO_*` credentials become optional (only the `env-admin` fallback uses the
 | `ODOO_PASSWORD` | No | — | Password (fallback if no API key) |
 | `ODOO_TIMEOUT` | No | `30` | Request timeout in seconds |
 | `ODOO_VERIFY_SSL` | No | `true` | SSL certificate verification |
-| `ODOO_CONFIG_DIR` | No | — | Extra directory searched first for a `.env`, ahead of `./.env` then `~/.config/odoo/.env` |
+| `ODOO_CONFIG_DIR` | No | — | Extra directory searched first for a `.env`, ahead of `./.env` then `~/.config/odoo/.env`. A variable already set in the process environment keeps its value: `.env` only fills what is unset. |
 | `MCP_TRANSPORT` | No | `stdio` | Transport: `stdio` or `streamable-http` |
 | `MCP_API_KEY` | HTTP: this **or** `USERS_DB_PATH` | — | Static bearer token (single-user HTTP, or admin fallback in multi-user mode). HTTP server `sys.exit(1)` if neither is set |
 | `USERS_DB_PATH` | No | — | Path to the CLORAG registry (`users.db`) → enables [multi-user mode](#multi-user-mode) |
@@ -582,7 +582,7 @@ env `ODOO_*` credentials become optional (only the `env-admin` fallback uses the
 | `MCP_PORT` | No | `8080` | HTTP port |
 | `MCP_VERBOSE` | No | `true` | Slant-ASCII startup banner to stderr (version, transport, masked creds, safety mode, capability counts). `false` to silence |
 | `MCP_SAFETY_MODE` | No | `strict` | `permissive`, `strict`, or **`locked`** (v1.16.0). `locked` activates `MCP_READ_ONLY=true`, `MCP_WRITE_ALLOWLIST` enforcement, `MCP_HOST=127.0.0.1` default, and `MCP_VALIDATE_PAYLOADS=true`. |
-| `MCP_READ_ONLY` | No | derived from mode | `true` to reject every method that is not a known read. Fail-closed: the gate is `method not in SAFE_METHODS`, so unrecognised methods (`message_post`, `toggle_active`, `convert_opportunity`, `create_from_urls`, …) are blocked rather than assumed safe. The 13 SAFE_METHODS (`search_read`, `read`, `fields_get`, …) pass through. |
+| `MCP_READ_ONLY` | No | derived from mode | `true` to reject every method that is not a known read. Fail-closed: the gate is `method not in SAFE_METHODS`, so unrecognised methods (`message_post`, `toggle_active`, `convert_opportunity`, `create_from_urls`, …) are blocked rather than assumed safe. The 11 SAFE_METHODS (`search_read`, `read`, `fields_get`, …) pass through. |
 | `MCP_WRITE_ALLOWLIST` | No | empty | Comma-separated `model.method` (or `model.*`) entries permitted as side effects. Enforced under `locked` mode, or whenever set explicitly. |
 | `MCP_VALIDATE_PAYLOADS` | No | derived from mode | `true` to validate write payloads against live `fields_get` before issuing a confirmation token. Catches hallucinated fields and readonly writes. |
 | `MCP_SAFETY_AUDIT` | No | — | `true` to log safety audit to stderr |
@@ -625,9 +625,9 @@ Full documentation lives in the **[Wiki](https://github.com/AlanOgic/odoo-mcp-19
 
 ## Requirements
 
-- Python 3.10+
+- Python 3.11+
 - Odoo 19+
-- FastMCP >=4.1.5,<5 (with tasks extra)
+- FastMCP >=4.2.3,<5 (with tasks extra)
 - requests 2.32.4+
 
 ## License
