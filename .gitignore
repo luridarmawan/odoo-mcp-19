@@ -72,3 +72,7 @@ htmlcov/
 
 registry/
 secrets/
+
+AGENTS.md
+memory/
+
