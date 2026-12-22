@@ -8,6 +8,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ## [Unreleased]
 
 ### Added
+- **Unauthenticated `GET /health` that pings Odoo** (`src/odoo_mcp/health.py`). `/mcp` keeps
+  answering 401 when the container loses egress to Odoo, so outages only surfaced as tool-call
+  timeouts. `/health` requests `GET {ODOO_URL}/web/version` (no login); `/health?deep=1` runs
+  `res.users/search_count` over JSON-2 with the env service key. 200 `{"status":"ok",…}` or 503
+  `{"status":"degraded","error":…}` (`timeout`, `connect_refused`, `dns`, `http_<code>`, `tls`,
+  `bad_response`, `no_credentials`, `error`); hard timeout `MCP_HEALTH_TIMEOUT` (3 s), result
+  cached `MCP_HEALTH_CACHE_TTL` (10 s) per mode with concurrent requests sharing one probe. The
+  body never carries the URL, database, username or key. The compose healthcheck still probes
+  `/mcp`, so an Odoo outage does not mark the MCP container unhealthy.
 - **`docker-compose.yml` has a healthcheck.** Every 60 s a Python one-liner requests `/mcp`
   inside the container: any answer below 500 is healthy (an unauthenticated probe gets 401), a
   5xx, a refused connection or a 5 s timeout is not, so a hung event loop shows as `unhealthy`
