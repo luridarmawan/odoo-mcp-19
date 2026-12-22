@@ -21,6 +21,32 @@ execute_method("sale.order", "search_read",
     kwargs_json='{"domain": [["state", "=", "sale"]], "fields": ["name", "amount_total"], "limit": 10}')
 ```
 
+## About this fork
+
+This repository is a fork of [AlanOgic/odoo-mcp-19](https://github.com/AlanOgic/odoo-mcp-19).
+It adds four things the original does not have:
+
+| Addition | What it does | Details |
+|---|---|---|
+| `GET /health` | Unauthenticated HTTP route that tells a monitor whether Odoo is reachable | [docs/health-endpoint.md](docs/health-endpoint.md) |
+| Markdown to HTML | Converts Markdown to HTML for `html` fields and chatter bodies before sending | [docs/markdown-to-html.md](docs/markdown-to-html.md) |
+| `confirmation_ref` | Returns the confirmation nonce under a name that MCP gateways do not redact | [docs/confirmation-ref.md](docs/confirmation-ref.md) |
+| Standalone multi-user | A script and a guide to run multi-user mode without CLORAG | [docs/multi-user-standalone.md](docs/multi-user-standalone.md) |
+
+**These changes are not in the original repository, and could not be proposed there.** On
+2026-12-22 GitHub refused both a pull request and an issue from this fork's account: the
+original repository accepts pull requests from collaborators only, and issue creation was
+refused as well. Until that changes, the additions live here only.
+
+- **Install this fork:** `pip install git+https://github.com/luridarmawan/odoo-mcp-19.git`.
+  The install commands further down point at the original repository, which does not have
+  these additions.
+- **Ready for upstream:** each addition is also on its own branch, based on the original's
+  v2.4.0: `pr/health-endpoint`, `pr/markdown-to-html`, `pr/confirmation-ref` and
+  `pr/multi-user-standalone`.
+- **Version:** `master` here follows the original up to v2.3.0. The original's v2.4.0 is not
+  merged into `master` yet.
+
 ## Who this is for
 
 - **You run Odoo 19+** and want an assistant that queries and updates it directly, instead of
