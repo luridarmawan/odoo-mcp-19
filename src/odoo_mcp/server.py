@@ -40,6 +40,7 @@ from .constants import (
     _validate_method,
     _validate_model,
 )
+from .health import register_health_route
 from .models import (
     BatchExecuteResponse,
     BatchOperationResult,
@@ -1127,3 +1128,7 @@ def read_resource(uri: str, max_chars: int = _READ_RESOURCE_MAX_CHARS) -> str:
             ],
         }
     )
+
+
+# Unauthenticated GET /health that pings Odoo (custom routes skip MCP auth).
+register_health_route(mcp)
