@@ -44,8 +44,7 @@ refused as well. Until that changes, the additions live here only.
 - **Ready for upstream:** each addition is also on its own branch, based on the original's
   v2.4.0: `pr/health-endpoint`, `pr/markdown-to-html`, `pr/confirmation-ref` and
   `pr/multi-user-standalone`.
-- **Version:** `master` here follows the original up to v2.3.0. The original's v2.4.0 is not
-  merged into `master` yet.
+- **Version:** `master` here includes the original up to v2.4.0.
 
 ## Who this is for
 
@@ -661,3 +660,7 @@ Full documentation lives in the **[Wiki](https://github.com/AlanOgic/odoo-mcp-19
 ## License
 
 MIT
+
+---
+
+Enhanced by [TeamThumb AI](https://teamthumb.ai.id)
