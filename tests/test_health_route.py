@@ -26,10 +26,12 @@ class _FakeOdoo(BaseHTTPRequestHandler):
     deep_calls = 0
     status = 200
     last_auth: str | None = None
+    last_user_agent: str | None = None
 
     def do_GET(self):  # noqa: N802
         assert self.path == "/web/version"
         type(self).version_calls += 1
+        type(self).last_user_agent = self.headers.get("User-Agent")
         self._reply({"server_version": "19.0", "version_info": [19, 0, 0, "final", 0, ""]})
 
     def do_POST(self):  # noqa: N802
@@ -65,6 +67,7 @@ def fake_odoo(monkeypatch):
     _FakeOdoo.version_calls = _FakeOdoo.deep_calls = 0
     _FakeOdoo.status = 200
     _FakeOdoo.last_auth = None
+    _FakeOdoo.last_user_agent = None
     srv = HTTPServer(("127.0.0.1", 0), _FakeOdoo)
     threading.Thread(target=srv.serve_forever, daemon=True).start()
     _set_env(monkeypatch, f"http://127.0.0.1:{srv.server_port}")
@@ -113,6 +116,14 @@ def test_ok(fake_odoo):
     assert isinstance(body["latency_ms"], int)
     assert r.headers["cache-control"] == "no-store"
     _assert_no_secrets(r.text)
+
+
+def test_version_probe_sends_its_own_user_agent(fake_odoo):
+    """Cloudflare error 1010 bans urllib's default "Python-urllib/3.x" signature (403)."""
+    assert _client().get("/health").status_code == 200
+    ua = _FakeOdoo.last_user_agent or ""
+    assert ua.startswith("odoo-mcp-19-health/")
+    assert "Python-urllib" not in ua
 
 
 def test_timeout_answers_503_within_4s(blackhole):
