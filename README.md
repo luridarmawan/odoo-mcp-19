@@ -72,7 +72,7 @@ layer blocks every non-safe method.
 | **Multi-user mode** | Per-user bearer keys and personal Odoo clients, so every write is attributed to a real person |
 | **Reference data** | 30 documented ORM methods, 13 modules with special-method knowledge, including the Enterprise AI module |
 
-Built on **FastMCP 4** (`>=4.2.3,<5`): one deployment speaks both **MCP 2026-07-28**
+Built on **FastMCP 4** (`>=4.2.10,<5`): one deployment speaks both **MCP 2026-07-28**
 (sessionless — any replica behind a plain load balancer can answer) and **MCP 2025-11-25**
 (session-based), negotiated per connection, so older clients keep working. Background tasks,
 progress tracking, icons and structured outputs are available in both. See the
@@ -604,7 +604,7 @@ env `ODOO_*` credentials become optional (only the `env-admin` fallback uses the
 | `MCP_API_KEY` | HTTP: this **or** `USERS_DB_PATH` | — | Static bearer token (single-user HTTP, or admin fallback in multi-user mode). HTTP server `sys.exit(1)` if neither is set |
 | `USERS_DB_PATH` | No | — | Path to the CLORAG registry (`users.db`) → enables [multi-user mode](#multi-user-mode) |
 | `TOKEN_ENCRYPTION_KEY` / `TOKEN_ENCRYPTION_KEY_FILE` | With `USERS_DB_PATH` | — | Secret to decrypt registry Odoo credentials — must equal CLORAG's value |
-| `MCP_HOST` | No | `0.0.0.0` (`127.0.0.1` under `locked`) | HTTP bind address. Default flips to localhost when `MCP_SAFETY_MODE=locked`. |
+| `MCP_HOST` | No | `0.0.0.0` (`127.0.0.1` under `locked`) | HTTP bind address. Default flips to localhost when `MCP_SAFETY_MODE=locked`. A loopback bind answers `421` to a `Host` or `Origin` naming another host (FastMCP 4.2.9+): behind a reverse proxy or tunnel that forwards its public hostname, allow it with `FASTMCP_HTTP_ALLOWED_HOSTS='["mcp.example.com"]'` (a JSON list; a comma-separated value stops the server at startup). |
 | `MCP_PORT` | No | `8080` | HTTP port |
 | `MCP_HEALTH_TIMEOUT` | No | `3` | Seconds `GET /health` waits for Odoo before answering 503 `timeout` (HTTP only; read at startup) |
 | `MCP_HEALTH_CACHE_TTL` | No | `10` | Seconds a `/health` result (ok or degraded) is reused, kept separately for `/health` and `/health?deep=1` (read at startup) |
@@ -655,7 +655,7 @@ Full documentation lives in the **[Wiki](https://github.com/AlanOgic/odoo-mcp-19
 
 - Python 3.11+
 - Odoo 19+
-- FastMCP >=4.2.3,<5 (with tasks extra)
+- FastMCP >=4.2.10,<5 (with tasks extra)
 - requests 2.32.4+
 
 ## License

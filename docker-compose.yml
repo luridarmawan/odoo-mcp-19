@@ -2,8 +2,9 @@ services:
   odoo-mcp:
     build: .
     container_name: odoo-mcp-19
-    # Come back after a crash, docker daemon restart or host reboot. Without this
-    # the container stays down until someone runs `docker compose up -d` again.
+    # Brings the server back when the container exits or dockerd restarts (a
+    # containerd / docker-ce upgrade restarts it); a deliberate `docker stop`
+    # stays stopped. It does not act on `unhealthy` (see the healthcheck).
     restart: unless-stopped
     init: true
     ports:
