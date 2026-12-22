@@ -209,7 +209,7 @@ class HealthChecker:
         except asyncio.CancelledError:
             raise
         except BaseException as exc:  # noqa: BLE001 - classify everything
-            body = {
+            body: dict[str, Any] = {
                 "status": "degraded",
                 "odoo": "unreachable",
                 "error": classify_error(exc),
