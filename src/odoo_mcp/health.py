@@ -35,8 +35,12 @@ import requests
 from starlette.requests import Request
 from starlette.responses import JSONResponse
 
+from . import __version__
+
 HEALTH_TIMEOUT_S = float(os.environ.get("MCP_HEALTH_TIMEOUT", "3"))
 HEALTH_CACHE_TTL_S = float(os.environ.get("MCP_HEALTH_CACHE_TTL", "10"))
+
+HEALTH_USER_AGENT = f"odoo-mcp-19-health/{__version__}"
 
 Probe = Callable[[float], None]
 
@@ -111,7 +115,11 @@ def version_probe(timeout: float) -> None:
     ctx = None
     if url.startswith("https://") and not _verify_ssl():
         ctx = ssl._create_unverified_context()  # noqa: S323 - mirrors ODOO_VERIFY_SSL
-    req = urllib.request.Request(url, headers={"Accept": "application/json"}, method="GET")
+    # An explicit User-Agent: Cloudflare (error 1010) bans urllib's default
+    # "Python-urllib/3.x" signature, which made /health report http_403 while
+    # Odoo was up. The deep probe goes through requests and was not affected.
+    headers = {"Accept": "application/json", "User-Agent": HEALTH_USER_AGENT}
+    req = urllib.request.Request(url, headers=headers, method="GET")
     with urllib.request.urlopen(req, timeout=timeout, context=ctx) as resp:
         raw = resp.read(65536)
     try:
